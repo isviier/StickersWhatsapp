@@ -13,6 +13,8 @@ from streamlit_cropper import st_cropper
 LADO = 512                      # tamaño exigido por WhatsApp
 PESO_MAX = 500_000              # bytes por sticker animado
 DURACION_MAX = 10.0             # segundos
+DURACION_SONIDO = 5.0           # límite para stickers con sonido
+TIPOS_VIDEO = ["mp4", "mov", "webm", "mkv", "avi", "m4v", "3gp"]
 MIN_PACK, MAX_PACK = 3, 30
 VISTA_ANCHO, VISTA_ALTO = 320, 440   # tamaño del editor (cabe en un celular)
 # (fps, calidad): de mejor a más comprimido
@@ -71,6 +73,84 @@ def crear_sticker(ruta, inicio, duracion, recorte=None, progreso=None):
                     raise ValueError("El fragmento no tiene movimiento. Elige otra parte.")
                 return datos, fps, calidad
     raise ValueError("No baja de 500 KB. Usa una duración más corta.")
+
+
+def tiene_audio(ruta):
+    return bool(ejecutar(["ffprobe", "-v", "error", "-select_streams", "a",
+                          "-show_entries", "stream=index", "-of", "csv=p=0", ruta]).strip())
+
+
+def extraer_audio(ruta, inicio, duracion):
+    """Segmento de audio en WAV, para escucharlo antes de usarlo."""
+    with tempfile.TemporaryDirectory() as carpeta:
+        salida = Path(carpeta, "audio.wav")
+        ejecutar(["ffmpeg", "-v", "error", "-y", "-ss", f"{inicio:.2f}", "-i", ruta,
+                  "-t", f"{duracion:.2f}", "-map", "0:a:0", "-ac", "2",
+                  "-c:a", "pcm_s16le", str(salida)])
+        return salida.read_bytes()
+
+
+def crear_video_sonido(ruta, inicio, duracion, recorte, ruta_audio, inicio_audio):
+    """MP4 cuadrado: imagen del primer video y sonido del segundo."""
+    if recorte:
+        x, y, lado = recorte
+        encuadre = f"crop={lado}:{lado}:{x}:{y},scale={LADO}:{LADO}:flags=lanczos"
+    else:  # el MP4 no admite transparencia: bordes negros
+        encuadre = (f"scale={LADO}:{LADO}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                    f"pad={LADO}:{LADO}:(ow-iw)/2:(oh-ih)/2:color=black")
+    with tempfile.TemporaryDirectory() as carpeta:
+        salida = Path(carpeta, "sticker.mp4")
+        ejecutar(["ffmpeg", "-v", "error", "-y",
+                  "-ss", f"{inicio:.2f}", "-t", f"{duracion:.2f}", "-i", ruta,
+                  "-ss", f"{inicio_audio:.2f}", "-t", f"{duracion:.2f}", "-i", ruta_audio,
+                  "-map", "0:v:0", "-map", "1:a:0",
+                  "-vf", f"{PIXEL_CUADRADO},fps=24,{encuadre},format=yuv420p",
+                  "-af", "apad",  # completa con silencio si el audio es más corto
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                  "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+                  "-t", f"{duracion:.2f}", "-movflags", "+faststart", str(salida)])
+        return salida.read_bytes()
+
+
+def guardar_subida(archivo, clave):
+    """Guarda el archivo subido en una carpeta temporal y devuelve su ruta."""
+    if st.session_state.get(f"{clave}_id") != archivo.file_id:
+        carpeta = tempfile.TemporaryDirectory()
+        ruta = Path(carpeta.name, "video" + Path(archivo.name).suffix.lower())
+        ruta.write_bytes(archivo.getvalue())
+        st.session_state.update({f"{clave}_id": archivo.file_id,
+                                 f"{clave}_carpeta": carpeta, f"{clave}_ruta": str(ruta)})
+    return st.session_state[f"{clave}_ruta"]
+
+
+def seccion_audio(video_id, duracion):
+    """Segundo video: solo se usa su audio. Devuelve (ruta, inicio, id) o None."""
+    archivo = st.file_uploader("Sube el video del que quieres el audio",
+                               type=TIPOS_VIDEO, key=f"subir_audio_{video_id}")
+    if not archivo:
+        return None
+    ruta = guardar_subida(archivo, "audio")
+    if not tiene_audio(ruta):
+        st.warning("Ese video no tiene audio. Sube otro.")
+        return None
+    total = duracion_video(ruta)
+    inicio = 0.0
+    if total > 0.5:
+        inicio = st.slider("El audio empieza en (segundos)", 0.0, round(total - 0.5, 1),
+                           0.0, 0.1, key=f"ini_audio_{archivo.file_id}")
+    fin = min(inicio + duracion, total)
+    st.caption(f"Segmento: {inicio:.1f} s a {fin:.1f} s de {total:.1f} s. "
+               "Dura lo mismo que el sticker.")
+    if total - inicio < duracion - 0.05:
+        st.info("Queda poco audio: el final del sticker tendrá silencio.")
+    st.write("🔊 Escucha el segmento:")
+    st.audio(extraer_audio(ruta, inicio, duracion), format="audio/wav")
+    return ruta, inicio, archivo.file_id
+
+
+def agregar_al_paquete(datos):
+    st.session_state.stickers.append(datos)
+    st.session_state.previa = None
 
 
 def crear_paquete(stickers, titulo, autor):
@@ -134,15 +214,12 @@ st.title("🎬 Video a sticker de WhatsApp")
 st.session_state.setdefault("stickers", [])
 
 archivo = st.file_uploader("1. Sube un video vertical u horizontal",
-                           type=["mp4", "mov", "webm", "mkv", "avi", "m4v", "3gp", "gif"])
+                           type=TIPOS_VIDEO + ["gif"])
 
 if archivo:
-    if st.session_state.get("video_id") != archivo.file_id:
-        carpeta = tempfile.TemporaryDirectory()
-        ruta = Path(carpeta.name, "video" + Path(archivo.name).suffix.lower())
-        ruta.write_bytes(archivo.getvalue())
-        st.session_state.update(video_id=archivo.file_id, carpeta=carpeta, ruta=str(ruta))
-    ruta, video_id = st.session_state.ruta, st.session_state.video_id
+    ruta = guardar_subida(archivo, "video")
+    video_id = archivo.file_id
+    con_sonido = st.session_state.get(f"sonido_{video_id}", False)
 
     try:
         total = duracion_video(ruta)
@@ -151,11 +228,15 @@ if archivo:
         if total > 1:
             inicio = st.slider("Empieza en (segundos)", 0.0, round(total - 0.5, 1), 0.0, 0.1,
                                key=f"ini_{video_id}")
-        maximo = round(min(DURACION_MAX, total - inicio), 1)
+        limite = DURACION_SONIDO if con_sonido else DURACION_MAX
+        maximo = round(min(limite, total - inicio), 1)
         duracion = maximo
         if maximo > 0.5:
-            duracion = st.slider("Duración (segundos)", 0.5, maximo, min(4.0, maximo), 0.1,
-                                 key=f"dur_{video_id}")
+            anterior = st.session_state.get(f"elegida_{video_id}", 4.0)
+            duracion = st.slider("Duración (segundos)", 0.5, maximo,
+                                 float(min(anterior, maximo)), 0.1,
+                                 key=f"dur_{video_id}_{maximo}")
+            st.session_state[f"elegida_{video_id}"] = duracion
 
         st.subheader("3. Ajusta el encuadre")
         modo = st.radio("Formato", ["Recortar cuadrado", "Video completo con bordes"],
@@ -177,13 +258,48 @@ if archivo:
         else:
             st.image(cuadro, width=VISTA_ANCHO)
 
-        lleno = len(st.session_state.stickers) >= MAX_PACK
-        if st.button("✨ Crear sticker", type="primary", disabled=lleno):
-            barra = st.progress(0.0, "Procesando...")
-            datos, fps, calidad = crear_sticker(ruta, inicio, duracion, recorte, barra)
-            barra.empty()
-            st.session_state.stickers.append(datos)
-            st.success(f"Sticker agregado: {len(datos) / 1000:.0f} KB, {fps} fps.")
+        st.subheader("4. Sonido (opcional)")
+        st.toggle("Agregar el audio de otro video", key=f"sonido_{video_id}")
+        audio = None
+        if con_sonido:
+            st.caption(f"Con sonido, el sticker dura máximo {DURACION_SONIDO:.0f} segundos.")
+            audio = seccion_audio(video_id, duracion)
+
+        st.subheader("5. Vista previa")
+        # Si cambia cualquier ajuste, la vista previa anterior deja de valer
+        firma = (video_id, inicio, duracion, recorte, con_sonido,
+                 audio[1:] if audio else None)
+        if st.button("👁️ Generar vista previa", type="primary",
+                     disabled=con_sonido and not audio):
+            if con_sonido:
+                with st.spinner("Uniendo imagen y sonido..."):
+                    datos = crear_video_sonido(ruta, inicio, duracion, recorte,
+                                               audio[0], audio[1])
+                detalle = f"{len(datos) / 1000:.0f} KB"
+            else:
+                barra = st.progress(0.0, "Procesando...")
+                datos, fps, calidad = crear_sticker(ruta, inicio, duracion, recorte, barra)
+                barra.empty()
+                detalle = f"{len(datos) / 1000:.0f} KB, {fps} fps"
+            st.session_state.previa = dict(firma=firma, datos=datos, detalle=detalle)
+
+        previa = st.session_state.get("previa")
+        if previa and previa["firma"] == firma:
+            st.caption(previa["detalle"])
+            if con_sonido:
+                st.video(previa["datos"], format="video/mp4", loop=True, width=300)
+                st.download_button("⬇️ Descargar MP4 con sonido", previa["datos"],
+                                   "sticker_con_sonido.mp4", "video/mp4", on_click="ignore")
+                st.info("En WhatsApp: stickers → **Crear sticker** → elige este MP4 y "
+                        "conserva su audio. Los stickers con sonido están en versiones "
+                        "beta y quizá aún no te aparezcan.")
+            else:
+                st.image(previa["datos"], width=256)
+                st.button("➕ Agregar al paquete", on_click=agregar_al_paquete,
+                          args=(previa["datos"],),
+                          disabled=len(st.session_state.stickers) >= MAX_PACK)
+        elif previa:
+            st.caption("Cambiaste los ajustes. Genera la vista previa otra vez.")
     except (subprocess.SubprocessError, ValueError, OSError) as error:
         st.error(str(error) if isinstance(error, ValueError)
                  else "FFmpeg no pudo procesar este video.")
@@ -191,7 +307,7 @@ if archivo:
 stickers = st.session_state.stickers
 if stickers:
     st.divider()
-    st.subheader(f"4. Tu paquete ({len(stickers)}/{MAX_PACK})")
+    st.subheader(f"Tu paquete sin sonido ({len(stickers)}/{MAX_PACK})")
     columnas = st.columns(3)
     for i, datos in enumerate(stickers):
         with columnas[i % 3]:
