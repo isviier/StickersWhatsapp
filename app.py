@@ -65,6 +65,7 @@ CARGA_ESPACIAL = r'''
     margin-top:-10px;border-radius:50%;background:#fff;box-shadow:0 0 14px 5px #fff,0 0 40px 14px #00e5ff}
   #ce .info{font-size:13px;opacity:.75;text-align:center;max-width:84vw;overflow:hidden;
     text-overflow:ellipsis;white-space:nowrap}
+  #ce button[hidden]{display:none}
   #ce button{background:none;border:1px solid #ffffff44;color:#fff;border-radius:20px;
     padding:6px 16px;font-size:12px;cursor:pointer;opacity:.7}
   #ce.listo .halo{animation:ce-estallido .8s ease-out forwards}
@@ -112,20 +113,47 @@ CARGA_ESPACIAL = r'''
 
   const subidas = new Map();
   let visible = false, mostrado = 0, desde = 0, final = null, cuadro = 0, reloj = 0, nombre = "";
+  let espera = null, relojEspera = 0, aviso = "", ultimo = 0;
 
   function abrir() {
     clearTimeout(reloj);
     if (visible && !final) return;
+    aviso = ""; recargar.hidden = true;
     visible = true; final = null; mostrado = 0; desde = performance.now();
     ce.className = ""; ce.style.display = "flex"; $("button").textContent = "Ocultar";
     requestAnimationFrame(() => ce.classList.add("on"));
     cancelAnimationFrame(cuadro); cuadro = requestAnimationFrame(pintar);
   }
   function cerrar() {
-    visible = false; ce.classList.remove("on");
+    visible = false; ce.classList.remove("on"); clearTimeout(relojEspera); espera = null;
     reloj = setTimeout(() => { ce.style.display = "none"; cancelAnimationFrame(cuadro); }, 380);
   }
   $("button").onclick = cerrar;
+  const recargar = document.createElement("button");
+  recargar.type = "button"; recargar.textContent = "Recargar la página"; recargar.hidden = true;
+  recargar.onclick = () => location.reload();
+  ce.appendChild(recargar);
+
+  function fallo(titulo, ofrecerRecarga) {
+    aviso = titulo; final = "error"; ce.classList.add("error");
+    $("button").textContent = "Cerrar"; recargar.hidden = !ofrecerRecarga;
+  }
+  const mb = bytes => (bytes / 1048576).toFixed(1);
+
+  // Reacciona apenas se elige el archivo, antes de que empiece la subida
+  document.addEventListener("change", ev => {
+    const campo = ev.target;
+    if (!campo || campo.type !== "file" || !campo.files || !campo.files.length) return;
+    const f = campo.files[0];
+    const tipos = (campo.accept || "").toLowerCase().split(",").map(t => t.trim()).filter(t => t[0] === ".");
+    subidas.clear(); final = "nuevo"; abrir();
+    espera = f; nombre = f.name;
+    if (f.size > 200 * 1048576) { fallo("El video pesa más de 200 MB", false); return; }
+    if (tipos.length && !tipos.some(t => f.name.toLowerCase().endsWith(t))) {
+      fallo("Formato no admitido", false); return;
+    }
+    relojEspera = setTimeout(() => fallo("La subida no arrancó", true), 20000);
+  }, true);
 
   function totales() {
     let hecho = 0, total = 0;
@@ -161,12 +189,15 @@ CARGA_ESPACIAL = r'''
     $(".orbe").setAttribute("aria-valuenow", n);
     $(".arco").style.strokeDashoffset = 578.05 * (1 - mostrado / 100);
     $(".barra").style.width = mostrado + "%";
-    const fase = final === "error" ? "No se pudo subir" : n >= 100 ? "¡Archivo recibido!"
+    const detenida = !espera && !final && total && hecho < total && ahora - ultimo > 20000;
+    const fase = final === "error" ? aviso || "No se pudo subir" : espera ? "Preparando archivo…"
+      : detenida ? "Carga detenida: revisa tu internet" : n >= 100 ? "¡Archivo recibido!"
       : n >= 99 ? "Aterrizando…" : n >= 70 ? "Entrando en órbita"
       : n >= 30 ? "Cruzando la galaxia" : "Encendiendo motores";
     if ($(".fase").textContent !== fase) $(".fase").textContent = fase;
-    if (total) $(".info").textContent =
-      `${nombre} · ${(Math.min(hecho, total) / 1048576).toFixed(1)} de ${(total / 1048576).toFixed(1)} MB`;
+    if (espera) $(".info").textContent = `${nombre} · ${mb(espera.size)} MB`;
+    else if (total) $(".info").textContent =
+      `${nombre} · ${mb(Math.min(hecho, total))} de ${mb(total)} MB`;
     estrellasEnMarcha();
     if (final === "listo" && n >= 100 && !ce.classList.contains("listo") && ahora - desde > 900) {
       ce.classList.add("listo"); reloj = setTimeout(cerrar, 850);
@@ -185,11 +216,12 @@ CARGA_ESPACIAL = r'''
     if (this.__esSubida && datos instanceof FormData) {
       const archivo = [...datos.values()].find(v => v instanceof Blob);
       if (!visible || final) subidas.clear();
+      clearTimeout(relojEspera); espera = null; ultimo = performance.now();
       nombre = (archivo && archivo.name) || "archivo";
       const s = {hecho: 0, total: (archivo && archivo.size) || 0};
       subidas.set(this, s);
       this.upload.addEventListener("progress", e => {
-        if (e.lengthComputable) { s.hecho = e.loaded; s.total = e.total; }
+        if (e.lengthComputable) { s.hecho = e.loaded; s.total = e.total; ultimo = performance.now(); }
       });
       let cancelada = false;
       this.addEventListener("abort", () => cancelada = true);
@@ -343,6 +375,7 @@ def seccion_audio(video_id):
         return None
     try:
         ruta = guardar_subida(archivo, "audio")
+        st.success(f"Video recibido: {archivo.name} ({archivo.size / 1048576:.1f} MB)")
         if not tiene_audio(ruta):
             st.warning("Ese video no tiene audio. Sube otro.")
             return None
