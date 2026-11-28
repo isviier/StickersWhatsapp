@@ -113,7 +113,7 @@ CARGA_ESPACIAL = r'''
 
   const subidas = new Map();
   let visible = false, mostrado = 0, desde = 0, final = null, cuadro = 0, reloj = 0, nombre = "";
-  let espera = null, relojEspera = 0, aviso = "", ultimo = 0;
+  let espera = null, relojes = [], intento = 0, aviso = "", ultimo = 0;
 
   function abrir() {
     clearTimeout(reloj);
@@ -125,7 +125,7 @@ CARGA_ESPACIAL = r'''
     cancelAnimationFrame(cuadro); cuadro = requestAnimationFrame(pintar);
   }
   function cerrar() {
-    visible = false; ce.classList.remove("on"); clearTimeout(relojEspera); espera = null;
+    visible = false; ce.classList.remove("on"); parar();
     reloj = setTimeout(() => { ce.style.display = "none"; cancelAnimationFrame(cuadro); }, 380);
   }
   $("button").onclick = cerrar;
@@ -133,6 +133,29 @@ CARGA_ESPACIAL = r'''
   recargar.type = "button"; recargar.textContent = "Recargar la página"; recargar.hidden = true;
   recargar.onclick = () => location.reload();
   ce.appendChild(recargar);
+
+  function parar() { relojes.forEach(clearTimeout); relojes = []; espera = null; intento = 0; }
+
+  // Fallo conocido de Streamlit en Android: al abrir la galería se corta la conexión
+  // y el archivo elegido se pierde. Aquí se vuelve a entregar sin elegirlo otra vez.
+  function reintentar(archivo, etiqueta) {
+    if (espera !== archivo || final) return;
+    const caja = [...document.querySelectorAll('[data-testid="stFileUploader"]')]
+      .find(c => rotulo(c) === etiqueta);
+    const campo = caja && caja.querySelector('input[type="file"]');
+    if (!campo || campo.disabled) return;
+    const lista = new DataTransfer();
+    lista.items.add(archivo);
+    campo.files = lista.files;
+    const evento = new Event("change", {bubbles: true});
+    evento.esReintento = true;
+    intento++;
+    campo.dispatchEvent(evento);
+  }
+  function rotulo(caja) {
+    const r = caja && caja.querySelector('[data-testid="stWidgetLabel"]');
+    return r ? r.textContent : "";
+  }
 
   function fallo(titulo, ofrecerRecarga) {
     aviso = titulo; final = "error"; ce.classList.add("error");
@@ -143,16 +166,19 @@ CARGA_ESPACIAL = r'''
   // Reacciona apenas se elige el archivo, antes de que empiece la subida
   document.addEventListener("change", ev => {
     const campo = ev.target;
+    if (ev.esReintento) return;
     if (!campo || campo.type !== "file" || !campo.files || !campo.files.length) return;
     const f = campo.files[0];
     const tipos = (campo.accept || "").toLowerCase().split(",").map(t => t.trim()).filter(t => t[0] === ".");
-    subidas.clear(); final = "nuevo"; abrir();
+    parar(); subidas.clear(); final = "nuevo"; abrir();
     espera = f; nombre = f.name;
     if (f.size > 200 * 1048576) { fallo("El video pesa más de 200 MB", false); return; }
     if (tipos.length && !tipos.some(t => f.name.toLowerCase().endsWith(t))) {
       fallo("Formato no admitido", false); return;
     }
-    relojEspera = setTimeout(() => fallo("La subida no arrancó", true), 20000);
+    const etiqueta = rotulo(campo.closest('[data-testid="stFileUploader"]'));
+    relojes = [5, 11, 18, 27, 38].map(seg => setTimeout(() => reintentar(f, etiqueta), seg * 1000));
+    relojes.push(setTimeout(() => { if (espera === f) fallo("La subida no arrancó", true); }, 55000));
   }, true);
 
   function totales() {
@@ -190,7 +216,7 @@ CARGA_ESPACIAL = r'''
     $(".arco").style.strokeDashoffset = 578.05 * (1 - mostrado / 100);
     $(".barra").style.width = mostrado + "%";
     const detenida = !espera && !final && total && hecho < total && ahora - ultimo > 20000;
-    const fase = final === "error" ? aviso || "No se pudo subir" : espera ? "Preparando archivo…"
+    const fase = final === "error" ? aviso || "No se pudo subir" : espera ? (intento ? "Reconectando… reintentando" : "Preparando archivo…")
       : detenida ? "Carga detenida: revisa tu internet" : n >= 100 ? "¡Archivo recibido!"
       : n >= 99 ? "Aterrizando…" : n >= 70 ? "Entrando en órbita"
       : n >= 30 ? "Cruzando la galaxia" : "Encendiendo motores";
@@ -216,7 +242,7 @@ CARGA_ESPACIAL = r'''
     if (this.__esSubida && datos instanceof FormData) {
       const archivo = [...datos.values()].find(v => v instanceof Blob);
       if (!visible || final) subidas.clear();
-      clearTimeout(relojEspera); espera = null; ultimo = performance.now();
+      parar(); ultimo = performance.now();
       nombre = (archivo && archivo.name) || "archivo";
       const s = {hecho: 0, total: (archivo && archivo.size) || 0};
       subidas.set(this, s);
